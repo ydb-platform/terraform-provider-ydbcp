@@ -1,0 +1,64 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - run: go build -v ./...
+      - run: go vet ./...
+      - run: go test -v ./...
+
+  # Acceptance tests against a live ydbcp + YDB (dummy auth), using the
+  # docker compose stack from the ydbcp repo. Also serves as a compatibility
+  # check of the provider against the current ydbcp main.
+  acceptance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out ydbcp (server under test)
+        uses: actions/checkout@v4
+        with:
+          repository: ydb-platform/ydbcp
+          path: ydbcp-server
+      - name: Start ydbcp stack
+        working-directory: ydbcp-server
+        run: |
+          # the image bakes in S3 credential files from the build context
+          echo "ydbcp" > access_key
+          echo "password" > secret_key
+          docker compose up --build -d
+          for i in $(seq 1 120); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' local-ydbcp 2>/dev/null || echo starting)"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          echo "ydbcp did not become healthy" >&2
+          docker logs local-ydbcp >&2 || true
+          exit 1
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Run acceptance tests
+        env:
+          TF_ACC: "1"
+          YDBCP_ENDPOINT: localhost:50051
+          YDBCP_TEST_DATABASE: /local
+          YDBCP_TEST_DATABASE_ENDPOINT: grpcs://local-ydb:2135
+        run: go test ./internal/provider/ -v -timeout 15m
